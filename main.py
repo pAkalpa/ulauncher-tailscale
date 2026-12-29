@@ -19,15 +19,25 @@ class TailscaleNode(TypedDict):
     online: bool
 
 
+class TailscaleProfile(TypedDict):
+    id: str
+    name: str
+    tailnet: str
+    account: str
+    selected: bool
+
+
 class TailscaleExtension(Extension):
     def __init__(self):
         super().__init__()
         self.subscribe(KeywordQueryEvent, KeywordQueryEventListener(self))
         self.subscribe(ItemEnterEvent, ItemEnterEventListener(self))
         self._cache_nodes: List[TailscaleNode] = []
+        self._cache_profiles: List[TailscaleProfile] = []
         self._cache_timestamp: float = 0
         self._cache_duration: int = 10
         self.online = False
+        self.backend_state = ""
         self.check_online()
 
     def _list_nodes(self) -> List[TailscaleNode]:
@@ -47,7 +57,7 @@ class TailscaleExtension(Extension):
                     {
                         "hostname": node["HostName"],
                         "ipv4": next(
-                            (ip for ip in node["TailscaleIPs"] if "." in ip), ""
+                            (ip for ip in node["TailscaleIPs"] or [] if "." in ip), ""
                         ),
                         "online": node["Online"],
                     }
@@ -65,26 +75,99 @@ class TailscaleExtension(Extension):
             add_node(status["Self"])
             self.online = status["Self"]["Online"]
 
-            # Add peer nodes
-            for peer in status["Peer"].values():
+            # Add peer nodes ("Peer" is null when the tailnet has no other nodes)
+            for peer in (status["Peer"] or {}).values():
                 add_node(peer)
 
             return nodes
         except (subprocess.CalledProcessError, json.JSONDecodeError, FileNotFoundError):
             return []
 
-    def list_nodes(self) -> List[TailscaleNode]:
+    def _list_profiles(self) -> List[TailscaleProfile]:
+        try:
+            result = subprocess.run(
+                ["tailscale", "switch", "--list", "--json"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            return [
+                {
+                    "id": profile["id"],
+                    "name": profile["nickname"] or profile["account"],
+                    "tailnet": profile["tailnet"],
+                    "account": profile["account"],
+                    "selected": profile["selected"],
+                }
+                for profile in json.loads(result.stdout) or []
+            ]
+        except (subprocess.CalledProcessError, json.JSONDecodeError, FileNotFoundError):
+            return []
+
+    def _refresh_cache(self):
         current_time = time.time()
 
         # Check if cache is still valid (within 10 seconds)
         if current_time - self._cache_timestamp < self._cache_duration:
-            return self._cache_nodes
+            return
 
         # Cache is expired, refresh it
         self._cache_nodes = self._list_nodes()
+        self._cache_profiles = self._list_profiles()
         self._cache_timestamp = current_time
 
+    def list_nodes(self) -> List[TailscaleNode]:
+        self._refresh_cache()
         return self._cache_nodes
+
+    def list_profiles(self) -> List[TailscaleProfile]:
+        self._refresh_cache()
+        return self._cache_profiles
+
+    def handle_switch_action(self, profile_id: str):
+        error = None
+
+        try:
+            subprocess.run(
+                ["tailscale", "switch", profile_id],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+        except subprocess.CalledProcessError as e:
+            error = (e.stderr or e.stdout).strip() or "Unknown error"
+        except subprocess.TimeoutExpired:
+            error = "Timed out waiting for Tailscale"
+        except FileNotFoundError:
+            error = "The tailscale command was not found"
+
+        # The nodes and selected profile belong to the previous profile
+        self._cache_timestamp = 0
+
+        if error:
+            return RenderResultListAction(
+                [
+                    ExtensionResultItem(
+                        icon="images/offline.png",
+                        name="Couldn't switch profile",
+                        description=error,
+                        on_enter=DoNothingAction(),
+                    )
+                ]
+            )
+
+        # Give the new profile up to 5 seconds to connect, unless it's not going
+        # to (e.g. it was left turned off, or it needs to log in again)
+        for _ in range(10):
+            self.check_online()
+            if self.online or self.backend_state in ("Stopped", "NeedsLogin"):
+                break
+            time.sleep(0.5)
+
+        # Drop the query, since it was used to find the profile
+        return self.render(None)
 
     def handle_toggle_action(self, query: str | None):
         try:
@@ -109,6 +192,7 @@ class TailscaleExtension(Extension):
             )
 
             status = json.loads(result.stdout)
+            self.backend_state = status["BackendState"]
             self.online = status["Self"]["Online"]
         except (subprocess.CalledProcessError, json.JSONDecodeError, FileNotFoundError):
             return False
@@ -116,16 +200,36 @@ class TailscaleExtension(Extension):
     def render(self, query: str | None):
         limit = int(self.preferences.get("limit", "9"))
 
+        profiles = self.list_profiles()
+        current = next((p["name"] for p in profiles if p["selected"]), None)
+
+        status = f"You're {'Online' if self.online else 'Offline'}"
+        if current and len(profiles) > 1:
+            status += f" ({current})"
+
         all = [
             ExtensionResultItem(
                 icon=f"images/{'online' if self.online else 'offline'}.png",
                 name="Status",
-                description=f"You're {'Online' if self.online else 'Offline'}",
+                description=status,
                 on_enter=ExtensionCustomAction(
                     {"action": "toggle", "query": query}, True
                 ),
                 keyword="status",
             )
+        ] + [
+            ExtensionResultItem(
+                icon="images/tailscale.png",
+                name=f"Switch to {profile['name']}",
+                description=f"{profile['tailnet']} - {profile['account']}",
+                on_enter=ExtensionCustomAction(
+                    {"action": "switch", "profile": profile["id"]}, True
+                ),
+                # The id keeps keywords unique, which fuzzyfinder's sorting needs
+                keyword=f"switch profile {profile['name']} {profile['tailnet']} {profile['id']}",
+            )
+            for profile in profiles
+            if not profile["selected"]
         ] + [
             ExtensionResultItem(
                 icon="images/tailscale.png",
@@ -173,6 +277,9 @@ class ItemEnterEventListener(EventListener):
         data = event.get_data()
         if data and data.get("action") == "toggle":
             return self.extension.handle_toggle_action(data.get("query"))
+
+        if data and data.get("action") == "switch":
+            return self.extension.handle_switch_action(data["profile"])
 
         return DoNothingAction()
 
